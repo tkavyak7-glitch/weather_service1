@@ -3,14 +3,13 @@ import re
 import threading
 import time
 from datetime import datetime
-
 import requests
 
 # Simple thread-safe in-memory cache to prevent 429 rate-limit errors on Render
 _CACHE = {}
 _CACHE_LOCK = threading.Lock()
-WEATHER_CACHE_TTL = 900      # 15 minutes for weather forecasts
-GEO_CACHE_TTL = 86400        # 24 hours for city/village coordinates
+WEATHER_CACHE_TTL = 900   # 15 minutes for weather forecasts
+GEO_CACHE_TTL = 86400     # 24 hours for city/village coordinates
 
 
 def _get_cached(key):
@@ -34,7 +33,7 @@ WEATHER_CODES = {
     1: "Mainly clear",
     2: "Partly cloudy",
     3: "Overcast",
-    45: "Fog",
+    45: "Foggy",
     48: "Depositing rime fog",
     51: "Light drizzle",
     53: "Moderate drizzle",
@@ -46,9 +45,9 @@ WEATHER_CODES = {
     65: "Heavy rain",
     66: "Light freezing rain",
     67: "Heavy freezing rain",
-    71: "Slight snowfall",
-    73: "Moderate snowfall",
-    75: "Heavy snowfall",
+    71: "Slight snow fall",
+    73: "Moderate snow fall",
+    75: "Heavy snow fall",
     77: "Snow grains",
     80: "Slight rain showers",
     81: "Moderate rain showers",
@@ -56,26 +55,25 @@ WEATHER_CODES = {
     85: "Slight snow showers",
     86: "Heavy snow showers",
     95: "Thunderstorm",
-    96: "Thunderstorm with hail",
+    96: "Thunderstorm with slight hail",
     99: "Thunderstorm with heavy hail",
 }
 
 
 def get_weather_description(code):
-    return WEATHER_CODES.get(code, "Unknown weather condition")
+    return WEATHER_CODES.get(code, f"Unknown weather ({code})")
 
 
 class WeatherAPIError(Exception):
-    """Raised when the weather service cannot be reached."""
+    pass
 
 
 def request_json(url, params, retries=3, timeout=20, headers=None):
-    """GET a URL and return JSON. Retries on slow/failed connections
-    and 429 rate limits instead of crashing the whole program."""
+    """GET a URL and return JSON. Retries on slow/failed connections and 429 rate limits."""
+    last_error = None
     for attempt in range(retries):
         try:
-            response = requests.get(url, params=params, headers=headers,
-                                    timeout=timeout)
+            response = requests.get(url, params=params, headers=headers, timeout=timeout)
             if response.status_code == 429:
                 if attempt < retries - 1:
                     retry_after = response.headers.get("Retry-After")
@@ -90,60 +88,55 @@ def request_json(url, params, retries=3, timeout=20, headers=None):
             return response.json()
         except WeatherAPIError:
             raise
-        except (requests.exceptions.ConnectionError,
-                requests.exceptions.Timeout):
+        except (requests.exceptions.ConnectionError, requests.exceptions.Timeout) as error:
+            last_error = error
             if attempt < retries - 1:
                 time.sleep(1.5)
         except requests.exceptions.RequestException as error:
             raise WeatherAPIError(f"Weather service error: {error}")
-    raise WeatherAPIError(
-        "Could not connect to the weather service (connection timed out). "
-        "Please check your internet connection, turn off VPN/proxy if you use "
-        "one, and try again.")
+
+    raise WeatherAPIError(f"Failed to connect to weather service: {last_error}")
 
 
-# 2. Get coordinates of a city, town OR village
-def _build_location(name, latitude, longitude, full_name):
-    return {"name": name, "latitude": latitude,
-            "longitude": longitude, "full_name": full_name}
+# 2. City/Village Geocoding
+COMMON_CITIES = [
+    "Hyderabad", "Secunderabad", "Visakhapatnam", "Vijayawada", "Guntur",
+    "Nellore", "Kurnool", "Rajahmundry", "Tirupati", "Kakinada", "Kadapa",
+    "Anantapur", "Chittoor", "Ongole", "Eluru", "Machilipatnam", "Vizianagaram",
+    "Srikakulam", "Bengaluru", "Bangalore", "Chennai", "Mumbai", "Delhi",
+    "New Delhi", "Kolkata", "Pune", "Ahmedabad", "Jaipur", "Lucknow",
+    "Chandigarh", "Bhopal", "Indore", "Patna", "Ranchi", "Bhubaneswar",
+    "Guwahati", "Thiruvananthapuram", "Kochi", "Coimbatore", "Madurai",
+    "London", "New York", "Tokyo", "Paris", "Dubai", "Singapore", "Sydney",
+]
 
 
-def _score(result, hints, name):
-    """Pick the best match when many places share a name (common for villages)."""
-    area = " ".join(str(result.get(k, "")) for k in
-                    ("admin1", "admin2", "admin3", "admin4", "country")).lower()
-    score = 0
-    for h in hints:
-        if not h:
-            continue
-        if len(h) <= 2:
-            if re.search(rf"\b{re.escape(h)}\b", area):
-                score += 10
-        elif h in area:
-            score += 10                                     # district/state matches
-    if result.get("name", "").lower() == name.lower():
-        score += 5                                          # exact name
-    score += min(result.get("population") or 0, 10_000_000) / 10_000_000
-    return score
+def fix_city_spelling(name):
+    if len(name) < 4:
+        return name
+    matches = difflib.get_close_matches(name.title(), COMMON_CITIES, n=1, cutoff=0.82)
+    return matches[0] if matches else name
 
 
 def _search_nominatim(place):
-    """Backup search in OpenStreetMap - it knows many small villages and
-    hamlets that the main geocoder does not."""
+    """Fallback geocoder using OpenStreetMap for small villages/hamlets."""
     try:
         data = request_json(
             "https://openstreetmap.org",
             {"q": place, "format": "jsonv2", "limit": 1},
             headers={"User-Agent": "weather-chatbot-internship/1.0"},
         )
+        if data:
+            item = data[0]
+            return {
+                "name": item.get("name") or place,
+                "full_name": item.get("display_name", place),
+                "latitude": float(item["lat"]),
+                "longitude": float(item["lon"]),
+            }
     except WeatherAPIError:
-        return None
-    if not data:
-        return None
-    item = data[0]
-    full_name = item.get("display_name", place)
-    name = item.get("name") or full_name.split(",")[0]
-    return _build_location(name, float(item["lat"]), float(item["lon"]), full_name)
+        pass
+    return None
 
 
 def _geocode(name, hints, require_hint=False):
@@ -154,20 +147,33 @@ def _geocode(name, hints, require_hint=False):
     if not results:
         return None
 
-    best = max(results, key=lambda r: _score(r, hints, name))
-    if require_hint and _score(best, hints, name) < 10:
-        return None                      # no district/state match -> don't guess
+    if hints:
+        for res in results:
+            admin_parts = [
+                str(res.get("admin1", "")).lower(),
+                str(res.get("admin2", "")).lower(),
+                str(res.get("admin3", "")).lower(),
+                str(res.get("country", "")).lower(),
+            ]
+            if all(any(h in part for part in admin_parts) for h in hints):
+                full_parts = [res["name"]] + [
+                    res[k] for k in ("admin2", "admin1", "country") if res.get(k)
+                ]
+                res["full_name"] = ", ".join(full_parts)
+                return res
+        if require_hint:
+            return None
 
-    pieces = [best["name"], best.get("admin2"), best.get("admin1"),
-              best.get("country")]
-    full_name = ", ".join(dict.fromkeys(x for x in pieces if x))
-    return _build_location(best["name"], best["latitude"],
-                           best["longitude"], full_name)
+    res = results[0]
+    full_parts = [res["name"]] + [
+        res[k] for k in ("admin2", "admin1", "country") if res.get(k)
+    ]
+    res["full_name"] = ", ".join(full_parts)
+    return res
 
 
 def get_coordinates(place):
-    """place can be a city, town or village. For villages with common names,
-    add the district/state: 'Kothapalli, Chittoor' or 'Kothapalli Chittoor'."""
+    """place can be a city, town or village. For villages with common names, add the district/state: 'Kothapalli, Chittoor' or 'Kothapalli Chittoor'."""
     cache_key = f"geo:{place.strip().lower()}"
     cached = _get_cached(cache_key)
     if cached is not None:
@@ -176,16 +182,15 @@ def get_coordinates(place):
     parts = [p.strip() for p in place.split(",") if p.strip()]
     if not parts:
         return None
-    name, hints = parts[0], [p.lower() for p in parts[1:]]
 
-    # Normalize common Indian city spellings/former names (e.g. "Banglore"/"Bangalore" -> "Bengaluru")
-    # unless the caller explicitly passed a different location hint (e.g. "Bangalore, Pakistan").
+    name = parts[0]
+    hints = [p.lower() for p in parts[1:]]
+
     if not hints:
-        from code_mix import fix_city_spelling
         name = fix_city_spelling(name)
         place = name
 
-    # 1. Search with the name as typed.
+    # 1. Search with the name as typed
     location = _geocode(name, hints, require_hint=bool(hints))
     if location:
         _set_cached(cache_key, location, GEO_CACHE_TTL)
@@ -194,9 +199,11 @@ def get_coordinates(place):
     # 2. "kothapalli chittoor" (no comma)
     words = name.split()
     for k in range(len(words) - 1, 0, -1):
-        location = _geocode(" ".join(words[:k]),
-                            [w.lower() for w in words[k:]] + hints,
-                            require_hint=True)
+        location = _geocode(
+            " ".join(words[:k]),
+            [w.lower() for w in words[k:]] + hints,
+            require_hint=True,
+        )
         if location:
             _set_cached(cache_key, location, GEO_CACHE_TTL)
             return location
@@ -223,58 +230,63 @@ def get_weather(latitude, longitude):
     params = {
         "latitude": latitude,
         "longitude": longitude,
-        "current": ",".join([
-            "temperature_2m",
-            "relative_humidity_2m",
-            "precipitation",
-            "wind_speed_10m",
-            "weather_code",
-        ]),
-        "daily": ",".join([
-            "temperature_2m_max",
-            "temperature_2m_min",
-            "precipitation_probability_max",
-            "wind_speed_10m_max",
-            "weather_code",
-        ]),
-        "forecast_days": 16,   # API maximum; the "week" view shows the first 7
+        "current": "temperature_2m,relative_humidity_2m,wind_speed_10m,weather_code",
+        "daily": "weather_code,temperature_2m_max,temperature_2m_min,precipitation_probability_max",
+        "forecast_days": 16,
         "timezone": "auto",  # dates match the city's local time
     }
-
     data = request_json(url, params)
     _set_cached(cache_key, data, WEATHER_CACHE_TTL)
     return data
 
 
 # 4. Helpers to label days correctly
-def day_label(index, date_str):
-    """Return e.g. 'Tomorrow (Monday, 07 Dec 2026)'."""
-    date = datetime.strptime(date_str, "%Y-%m-%d")
-    pretty = date.strftime("%A, %d %b %Y")
-    names = {0: "Today", 1: "Tomorrow", 2: "Day after tomorrow"}
-    if index in names:
-        return f"{names[index]} ({pretty})"
-    return pretty
+def format_day_label(date_str, index):
+    date_obj = datetime.strptime(date_str, "%Y-%m-%d")
+    day_name = date_obj.strftime("%A, %b %d")
+    if index == 0:
+        return f"Today ({day_name})"
+    if index == 1:
+        return f"Tomorrow ({day_name})"
+    return day_name
 
 
 def show_day_forecast(weather, index):
-    """Show the forecast for one day: 0 = today ... 6 = 6 days from now."""
     daily = weather["daily"]
+    label = format_day_label(daily["time"][index], index)
+    t_max = daily["temperature_2m_max"][index]
+    t_min = daily["temperature_2m_min"][index]
+    rain = daily["precipitation_probability_max"][index]
+    desc = get_weather_description(daily["weather_code"][index])
 
-    if index < 0 or index >= len(daily["time"]):
-        print("Forecast is available only for the next 16 days.")
-        return
+    print(f"\n{label}:")
+    print(f"  Condition : {desc}")
+    print(f"  Temp      : {t_min}°C - {t_max}°C")
+    print(f"  Rain Prob : {rain}%")
 
-    print("\n==========", day_label(index, daily["time"][index]), "==========")
-    if index >= 7:
-        print("(Long-range forecast - less accurate than the first 7 days)")
-    print("Condition:", get_weather_description(daily["weather_code"][index]))
-    print("Max Temperature:", daily["temperature_2m_max"][index], "°C")
-    print("Min Temperature:", daily["temperature_2m_min"][index], "°C")
-    print("Rain Probability:", daily["precipitation_probability_max"][index], "%")
-    print("Max Wind Speed:", daily["wind_speed_10m_max"][index], "km/h")
-
-    # For today, also show the live current conditions
     if index == 0:
         current = weather["current"]
         print("\n--- Right now ---")
+        print("Temperature:", current["temperature_2m"], "°C")
+        print("Humidity:", current["relative_humidity_2m"], "%")
+        print("Wind Speed:", current["wind_speed_10m"], "km/h")
+        print("Condition:", get_weather_description(current["weather_code"]))
+
+
+def show_weekly_forecast(weather):
+    print("\n========== 7 DAY FORECAST ==========")
+    for i in range(min(7, len(weather["daily"]["time"]))):
+        show_day_forecast(weather, i)
+
+
+# 5. Understand what the user is asking for
+KNOWN_WORDS = [
+    "today", "tonight", "tomorrow", "overmorrow", "yesterday", "after",
+    "week", "weekly", "weekend", "current", "upcoming", "coming",
+    "monday", "tuesday", "wednesday", "thursday", "friday", "saturday", "sunday",
+]
+
+PROTECTED_WORDS = {
+    "later", "ahead", "forecast", "weather", "next", "from", "days",
+    "will", "what", "about", "after", "before", "seek", "peek", "weak",
+    "reek", "alter", "water", "sunny", "sundar", "sunder", "monsoon",
