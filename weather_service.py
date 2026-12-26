@@ -1,9 +1,31 @@
 import difflib
 import re
+import threading
 import time
 from datetime import datetime
 
 import requests
+
+# Simple thread-safe in-memory cache to prevent 429 rate-limit errors on Render
+_CACHE = {}
+_CACHE_LOCK = threading.Lock()
+WEATHER_CACHE_TTL = 900      # 15 minutes for weather forecasts
+GEO_CACHE_TTL = 86400        # 24 hours for city/village coordinates
+
+
+def _get_cached(key):
+    with _CACHE_LOCK:
+        entry = _CACHE.get(key)
+        if entry and time.time() < entry["expires_at"]:
+            return entry["value"]
+        if entry:
+            del _CACHE[key]
+    return None
+
+
+def _set_cached(key, value, ttl):
+    with _CACHE_LOCK:
+        _CACHE[key] = {"value": value, "expires_at": time.time() + ttl}
 
 
 # 1. Convert weather codes into descriptions
@@ -49,19 +71,29 @@ class WeatherAPIError(Exception):
 
 def request_json(url, params, retries=3, timeout=20, headers=None):
     """GET a URL and return JSON. Retries on slow/failed connections
-    instead of crashing the whole program."""
-    last_error = None
+    and 429 rate limits instead of crashing the whole program."""
     for attempt in range(retries):
         try:
             response = requests.get(url, params=params, headers=headers,
                                     timeout=timeout)
+            if response.status_code == 429:
+                if attempt < retries - 1:
+                    retry_after = response.headers.get("Retry-After")
+                    wait_sec = float(retry_after) if (retry_after and retry_after.isdigit()) else (2 ** (attempt + 1))
+                    time.sleep(min(wait_sec, 10))
+                    continue
+                raise WeatherAPIError(
+                    "Weather server is temporarily busy (rate limit reached). "
+                    "Please wait a few seconds and try again."
+                )
             response.raise_for_status()
             return response.json()
+        except WeatherAPIError:
+            raise
         except (requests.exceptions.ConnectionError,
-                requests.exceptions.Timeout) as error:
-            last_error = error
+                requests.exceptions.Timeout):
             if attempt < retries - 1:
-                time.sleep(1.5)          # wait a little, then try again
+                time.sleep(1.5)
         except requests.exceptions.RequestException as error:
             raise WeatherAPIError(f"Weather service error: {error}")
     raise WeatherAPIError(
@@ -100,7 +132,7 @@ def _search_nominatim(place):
     hamlets that the main geocoder does not."""
     try:
         data = request_json(
-            "https://nominatim.openstreetmap.org/search",
+            "https://openstreetmap.org",
             {"q": place, "format": "jsonv2", "limit": 1},
             headers={"User-Agent": "weather-chatbot-internship/1.0"},
         )
@@ -116,7 +148,7 @@ def _search_nominatim(place):
 
 def _geocode(name, hints, require_hint=False):
     """Search the main geocoder; returns a location dict or None."""
-    url = "https://geocoding-api.open-meteo.com/v1/search"
+    url = "https://open-meteo.com"
     params = {"name": name, "count": 10, "language": "en", "format": "json"}
     results = request_json(url, params).get("results") or []
     if not results:
@@ -136,6 +168,11 @@ def _geocode(name, hints, require_hint=False):
 def get_coordinates(place):
     """place can be a city, town or village. For villages with common names,
     add the district/state: 'Kothapalli, Chittoor' or 'Kothapalli Chittoor'."""
+    cache_key = f"geo:{place.strip().lower()}"
+    cached = _get_cached(cache_key)
+    if cached is not None:
+        return cached
+
     parts = [p.strip() for p in place.split(",") if p.strip()]
     if not parts:
         return None
@@ -148,30 +185,41 @@ def get_coordinates(place):
         name = fix_city_spelling(name)
         place = name
 
-    # 1. Search with the name as typed. If the user supplied a district/state
-    #    after a comma (e.g. "Kothapalli, Chittoor"), require that hint to match
-    #    so we don't return a different village with the same name.
+    # 1. Search with the name as typed.
     location = _geocode(name, hints, require_hint=bool(hints))
     if location:
+        _set_cached(cache_key, location, GEO_CACHE_TTL)
         return location
 
-    # 2. "kothapalli chittoor" (no comma): first word(s) = village,
-    #    the rest = district/state hint. Only accepted if the hint matches.
+    # 2. "kothapalli chittoor" (no comma)
     words = name.split()
     for k in range(len(words) - 1, 0, -1):
         location = _geocode(" ".join(words[:k]),
                             [w.lower() for w in words[k:]] + hints,
                             require_hint=True)
         if location:
+            _set_cached(cache_key, location, GEO_CACHE_TTL)
             return location
 
     # 3. Still not found (typical for small villages) -> OpenStreetMap
-    return _search_nominatim(place)
+    location = _search_nominatim(place)
+    if location:
+        _set_cached(cache_key, location, GEO_CACHE_TTL)
+    return location
 
 
 # 3. Get weather information (today + up to 15 more days)
 def get_weather(latitude, longitude):
-    url = "https://api.open-meteo.com/v1/forecast"
+    # Round coordinates to 2 decimals (~1.1 km) to maximize cache hits
+    lat_key = round(float(latitude), 2)
+    lon_key = round(float(longitude), 2)
+    cache_key = f"weather:{lat_key}:{lon_key}"
+
+    cached = _get_cached(cache_key)
+    if cached is not None:
+        return cached
+
+    url = "https://open-meteo.com"
     params = {
         "latitude": latitude,
         "longitude": longitude,
@@ -193,7 +241,9 @@ def get_weather(latitude, longitude):
         "timezone": "auto",  # dates match the city's local time
     }
 
-    return request_json(url, params)
+    data = request_json(url, params)
+    _set_cached(cache_key, data, WEATHER_CACHE_TTL)
+    return data
 
 
 # 4. Helpers to label days correctly
@@ -228,325 +278,3 @@ def show_day_forecast(weather, index):
     if index == 0:
         current = weather["current"]
         print("\n--- Right now ---")
-        print("Temperature:", current["temperature_2m"], "°C")
-        print("Humidity:", current["relative_humidity_2m"], "%")
-        print("Wind Speed:", current["wind_speed_10m"], "km/h")
-        print("Condition:", get_weather_description(current["weather_code"]))
-
-
-def show_weekly_forecast(weather):
-    print("\n========== 7 DAY FORECAST ==========")
-    for i in range(min(7, len(weather["daily"]["time"]))):
-        show_day_forecast(weather, i)
-
-
-# 5. Understand what the user is asking for
-KNOWN_WORDS = [
-    "today", "tonight", "tomorrow", "overmorrow", "yesterday", "after",
-    "week", "weekly", "weekend", "current", "upcoming", "coming",
-    "monday", "tuesday", "wednesday", "thursday",
-    "friday", "saturday", "sunday",
-]
-
-# Normal words that must NOT be "corrected" into one of the words above
-PROTECTED_WORDS = {"later", "ahead", "forecast", "weather", "next", "from",
-                   "days", "will", "what", "about", "after", "before",
-                   "seek", "peek", "weak", "reek", "alter", "water",
-                   "sunny", "sundar", "sunder", "monsoon", "could", "would",
-                   "should", "whether", "heard", "heart", "need", "feel"}
-
-# Common short forms / slang -> proper word
-SLANG = {
-    "tmrw": "tomorrow", "tmr": "tomorrow", "tomo": "tomorrow",
-    "2morrow": "tomorrow", "2moro": "tomorrow", "2mrw": "tomorrow",
-    "tom": "tomorrow", "tonite": "tonight", "2day": "today", "2nite": "tonight",
-    "mon": "monday", "tue": "tuesday", "tues": "tuesday",
-    "wed": "wednesday", "thu": "thursday", "thur": "thursday",
-    "thurs": "thursday", "fri": "friday",
-}
-
-# "sun" and "sat" are only weekdays when not used as ordinary English words
-# ("the sun is out", "I sat outside")
-_NON_WEEKDAY_PREV = {
-    "sun": {"the", "a", "no", "any", "hot", "bright", "afternoon", "morning",
-            "evening", "summer", "winter", "direct", "in", "under", "much"},
-    "sat": {"i", "we", "they", "he", "she", "you", "who", "just", "has", "have"},
-}
-
-NUMBER_WORDS = {
-    "one": "1", "two": "2", "three": "3", "four": "4",
-    "five": "5", "six": "6", "seven": "7", "eight": "8",
-    "nine": "9", "ten": "10", "eleven": "11", "twelve": "12",
-    "thirteen": "13", "fourteen": "14", "fifteen": "15", "sixteen": "16",
-}
-
-WEEKDAYS = ["monday", "tuesday", "wednesday", "thursday",
-            "friday", "saturday", "sunday"]
-
-
-def normalize_text(text):
-    """Lowercase, expand slang, turn number words into digits and fix small
-    spelling mistakes, e.g. 'tommorows weather' -> 'tomorrow weather'."""
-    text = text.lower().strip()
-    raw_words = re.findall(r"[a-z0-9]+", text)
-    words = []
-    for idx, word in enumerate(raw_words):
-        prev = raw_words[idx - 1] if idx > 0 else ""
-        if word == "sun" and prev not in _NON_WEEKDAY_PREV["sun"]:
-            nxt = raw_words[idx + 1] if idx + 1 < len(raw_words) else ""
-            if nxt not in {"out", "shine", "heat", "light", "down", "up", "is", "will"}:
-                word = "sunday"
-        elif word == "sat" and prev not in _NON_WEEKDAY_PREV["sat"]:
-            word = "saturday"
-        else:
-            word = SLANG.get(word, word)
-        word = NUMBER_WORDS.get(word, word)
-        if len(word) >= 4 and word not in KNOWN_WORDS and word not in PROTECTED_WORDS:
-            cutoff = 0.84 if len(word) <= 6 else 0.78
-            match = difflib.get_close_matches(word, KNOWN_WORDS, n=1, cutoff=cutoff)
-            if match:
-                word = match[0]
-        words.append(word)
-    return " ".join(words)
-
-
-def parse_request(text, weather):
-    """
-    Works out which day(s) the user means. Returns:
-      - a list of day indexes (0 = today ... 6), e.g. [1] or [0, 1, 2],
-      - "OUT"  if the day is beyond the 7-day forecast,
-      - "PAST" if the user asked about a past day,
-      - None   if the request was not understood.
-    """
-    text = normalize_text(text)
-    dates = [datetime.strptime(d, "%Y-%m-%d") for d in weather["daily"]["time"]]
-    total = len(dates)          # up to 16 days available
-    week = min(7, total)        # "a week" = the first 7 days
-
-    # Menu choices
-    if text == "1":
-        return [0]
-    if text == "2":
-        return [1]
-    if text == "3":
-        return list(range(week))
-
-    # Past
-    if (re.search(r"\byesterday\b", text)
-            or re.search(r"\b\d+\s+(?:days?|weeks?|months?)\s+ago\b", text)
-            or re.search(r"\b(?:days?|weeks?|months?)\s+ago\b", text)
-            or re.search(r"\blast\s+(?:week|month|year|night|morning|monday|"
-                         r"tuesday|wednesday|thursday|friday|saturday|sunday)\b", text)):
-        return "PAST"
-
-    # Out-of-range months / multi-week offsets
-    if re.search(r"\b(?:next|following|coming)\s+month\b|\bin\s+\d+\s+months?\b", text):
-        return "OUT"
-    m = re.search(r"\b(?:in|after)\s+(\d+)\s+weeks?\b", text)
-    if m:
-        n = int(m.group(1)) * 7
-        return [n] if n < total else "OUT"
-    if re.search(r"\b(?:in|after)\s+a\s+week\b", text):
-        return [7] if 7 < total else "OUT"
-
-    # "in 3 days", "after 5 days", "4 days later", "2 days ahead"
-    # (single day only for "in/after N days" and "N days later")
-    m = (re.search(r"\b(?:in|after)\s+(\d+)\s+days?\b", text)
-         or re.search(r"\b(\d+)\s+days?\s+(?:later|ahead)\b", text))
-    if m:
-        n = int(m.group(1))
-        return [n] if n < total else "OUT"
-
-    # "next 3 days", "coming 4 days", "3 day forecast", "for 5 days"
-    # (range starting today: "7 days from today", "next 5 days", "for 3 days")
-    m = (re.search(r"\b(?:next|coming|upcoming|following|for|within)\s+(\d+)\s+days?\b", text)
-         or re.search(r"\b(\d+)\s+days?\s+(?:from|starting|since)\s+(?:today|now)\b", text)
-         or re.search(r"\bfrom today\s+(?:to|till|until|upto|up to)\s+(\d+)\s+days?\b", text)
-         or re.search(r"\b(\d+)\s+days?\s+(?:forecast|weather|outlook)\b", text))
-    if m:
-        n = max(1, min(int(m.group(1)), total))
-        return list(range(n))
-
-    # Weekend
-    if "weekend" in text:
-        idx = [i for i, d in enumerate(dates[:week]) if d.weekday() in (5, 6)]
-        return idx or "OUT"
-
-    # Specific days. "day after tomorrow" must be checked BEFORE "tomorrow"
-    if re.search(r"\bday after\b|\bafter tomorrow\b|\bovermorrow\b", text):
-        return [2] if 2 < total else "OUT"
-    if "tomorrow" in text or re.search(r"\bnext day\b", text):
-        return [1] if 1 < total else "OUT"
-    if re.search(r"\b(today|tonight|now|current|currently|right now)\b", text):
-        return [0]
-
-    # Weekday names: "friday", "on monday", "next monday"
-    for name in WEEKDAYS:
-        if re.search(rf"\b{name}\b", text):
-            idx = [i for i, d in enumerate(dates) if d.strftime("%A").lower() == name]
-            if idx and idx[0] == 0 and "next" in text:
-                idx = idx[1:]          # "next monday" said on a Monday = 7 days away
-            return [idx[0]] if idx else "OUT"
-
-    # Whole week
-    if re.search(r"\bweek|\bweekly\b|\b7 ?-?days?\b|\bfull\s+(?:week|forecast)\b|"
-                 r"\bwhole\s+week\b|\ball days\b|\bnext days\b|\bfew days\b|"
-                 r"\bcoming days\b|\bupcoming days\b|\blong[- ]range\b", text):
-        return list(range(week))
-
-    # Weather-related words with no day mentioned -> assume today
-    if re.search(r"weather|forecast|rain|temperature|temp|hot|cold|humid|"
-                 r"wind|climate|umbrella|sunny|cloud|storm|snow|fog|sun\b", text):
-        return [0]
-
-    return None
-
-
-def show_forecast(weather, request):
-    if request == "OUT":
-        print("I can only show the forecast for the next 16 days (today + 15 days).")
-    elif request == "PAST":
-        print("I can only show today's weather and upcoming days, not past days.")
-    elif not request:
-        print("Sorry, I did not understand. Try: today, tomorrow, day after "
-              "tomorrow, in 4 days, next monday, weekend, next 3 days, "
-              "or 7 day forecast.")
-    elif len(request) > 1:
-        print("\n========== FORECAST ==========")
-        for i in request:
-            show_day_forecast(weather, i)
-    else:
-        show_day_forecast(weather, request[0])
-
-
-# 6. Pick a city out of a sentence, e.g. "weather of 7 days from today in tirupati"
-TIME_WORDS = (r"today|tonight|tomorrow|overmorrow|yesterday|week|weeks|weekend|weekly|"
-              r"days?|months?|now|next|coming|upcoming|following|forecast|forecasts|"
-              r"weather|monday|tuesday|wednesday|thursday|friday|saturday|sunday|"
-              r"morning|afternoon|evening|night|midnight|noon|after|from|later|ago|"
-              r"last|please|and|or|on|in|at|for|of|to|with|the|this|that|these|those|"
-              r"all|full|whole|rain|raining|rainy|rains|umbrella|drizzle|showers?|"
-              r"storms?|thunderstorms?|monsoon|snow|snowy|fog|foggy|sunny|clouds?|"
-              r"cloudy|temp|temperature|hot|cold|warm|cool|heat|chilly|wind|winds|"
-              r"windy|breeze|humidity|humid|wear|wearing|clothes|clothing|jacket|"
-              r"sweater|coat|climate|outlook|will|is|it|be|do|does|should|need|carry|"
-              r"bring|take|can|could|would|tell|show|give|check|what|how|there|any|"
-              r"if|are|me|my|us|you|your|our|about")
-CITY_STOP_WORDS = {"the", "a", "an", "my", "this", "these", "those", "me", "us", "it",
-                   "you", "your", "our", "all", "any", "some", "no", "last", "next",
-                   "morning", "afternoon", "evening", "night", "noon", "midnight"}
-
-
-def split_city(query):
-    """Returns (query_without_city, city). city is None if no city is mentioned."""
-    # Try every "in/at/for", so "at night in Delhi" or "for the next 3 days in Tirupati"
-    # still finds the real city.
-    for m in re.finditer(r"\b(?:in|at|for)\s+(?=([A-Za-z][A-Za-z .,'-]*))",
-                         query, re.IGNORECASE):
-        city_tokens = []
-        for token in m.group(1).split():
-            stripped = token.strip(".?!'")
-            is_possessive = bool(re.search(r"'s$", stripped, flags=re.IGNORECASE))
-            clean = re.sub(r"'s$", "", stripped, flags=re.IGNORECASE)
-            word = clean.strip(",")
-            if not word:
-                break
-            norm_word = normalize_text(word)
-            if not norm_word or re.fullmatch(TIME_WORDS, norm_word):
-                break
-            city_tokens.append(clean)
-            if is_possessive:
-                break
-
-        if not city_tokens or city_tokens[0].lower() in CITY_STOP_WORDS:
-            continue
-
-        city = " ".join(city_tokens).rstrip(", ")
-        span_pattern = r"\b(?:in|at|for)\s+" + re.escape(city) + r"(?:'s)?\b"
-        rest = re.sub(span_pattern, " ", query[m.start():], count=1, flags=re.IGNORECASE)
-        rest = (query[:m.start()] + rest)
-        rest = re.sub(r"\s+", " ", rest).strip()
-        return rest, city
-
-    return query, None
-
-
-# Words that show a sentence is about weather / a day, even without the word "weather"
-QUERY_WORDS = (r"today|tonight|tomorrow|overmorrow|yesterday|day after|week|weeks|"
-               r"weekend|weekly|forecast|weather|rain|rainy|raining|umbrella|temperature|"
-               r"temp|hot|cold|warm|cool|humidity|humid|wind|windy|wear|clothes|jacket|"
-               r"sweater|sunny|cloud|cloudy|storm|snow|fog|drizzle|shower|month|ago|last|"
-               r"monday|tuesday|wednesday|thursday|friday|saturday|sunday|\d+ days?")
-
-
-def has_weather_or_day_word(text):
-    """True for sentences like 'today in tirupati', 'next monday', 'in 3 days'."""
-    return bool(re.search(rf"\b(?:{QUERY_WORDS})\b", normalize_text(text)))
-
-
-# 7. Main program
-def main():
-    text = input("Enter city or village name: ").strip()
-
-    # The user may type a whole sentence here, e.g.
-    # "what is weather of 6 days from today in tirupati"
-    rest, city_in_text = split_city(text)
-    city = city_in_text or text
-    first_query = rest if city_in_text else None
-
-    try:
-        location = get_coordinates(city)
-        if not location:
-            print("Place not found! Try adding the district, e.g. 'Kothapalli, Chittoor'.")
-            return
-        weather = get_weather(location["latitude"], location["longitude"])
-    except WeatherAPIError as error:
-        print(error)
-        return
-
-    print("Location:", location.get("full_name", location["name"]))
-
-    if first_query:
-        show_forecast(weather, parse_request(first_query, weather))
-
-    print("\nAsk in your own words, for example:")
-    print("  tomorrow's weather | day after tomorrow | 7 days from today")
-    print("  next monday | weekend | next 3 days | 7 day forecast")
-    print("  weather in Kothapalli, Chittoor tomorrow  (city or village)")
-    print("Or type a number: 1 = Today, 2 = Tomorrow, 3 = 7-Day Forecast")
-    print("Type 'exit' to quit.")
-
-    while True:
-        query = input("\nWhat forecast do you want? ")
-
-        if query.lower().strip() in ("exit", "quit", "q", "bye"):
-            break
-
-        # Did the user mention a (new) city inside the sentence?
-        rest, new_city = split_city(query)
-        city_changed = False
-        if new_city:
-            try:
-                new_location = get_coordinates(new_city)
-                if new_location:
-                    new_weather = get_weather(new_location["latitude"],
-                                              new_location["longitude"])
-                    location, weather = new_location, new_weather
-                    city_changed = True
-                else:
-                    rest = query      # not a real city, treat as normal text
-            except WeatherAPIError as error:
-                print(error)
-                continue
-
-        if city_changed:
-            print("Location:", location.get("full_name", location["name"]))
-
-        request = parse_request(rest, weather)
-        if request is None and city_changed:
-            request = [0]             # only a city was given -> show today
-        show_forecast(weather, request)
-
-
-if __name__ == "__main__":
-    main()
