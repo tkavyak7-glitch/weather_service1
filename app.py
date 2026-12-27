@@ -8,6 +8,7 @@ import wave
 from array import array
 from pathlib import Path
 
+import requests
 from flask import Flask, Response, jsonify, request, send_from_directory, session
 
 from chatbot import _place_from_coordinates, dashboard_data, handle_message_with_lang
@@ -113,6 +114,31 @@ def _recognize_with_confidence(wav_bytes, lang_tag):
     return lang_tag, "", 0.0
 
 
+# Whisper (hosted by Groq) detects the spoken language by itself
+_WHISPER_LANGS = {
+    "english": "en", "telugu": "te", "hindi": "hi", "tamil": "ta", "kannada": "kn",
+    "malayalam": "ml", "bengali": "bn", "marathi": "mr", "gujarati": "gu", "punjabi": "pa",
+    "urdu": "ur", "spanish": "es", "french": "fr", "german": "de", "portuguese": "pt",
+    "italian": "it", "russian": "ru", "arabic": "ar", "japanese": "ja", "korean": "ko",
+    "chinese": "zh",
+}
+
+
+def _whisper_stt(wav_bytes, key):
+    """Return (language_code, text). One request, no language hint."""
+    res = requests.post(
+        "https://api.groq.com/openai/v1/audio/transcriptions",
+        headers={"Authorization": f"Bearer {key}"},
+        files={"file": ("speech.wav", wav_bytes, "audio/wav")},
+        data={"model": "whisper-large-v3", "response_format": "verbose_json", "temperature": "0"},
+        timeout=20,
+    )
+    res.raise_for_status()
+    data = res.json()
+    name = str(data.get("language", "")).lower()
+    return _WHISPER_LANGS.get(name, name if len(name) == 2 else "en"), str(data.get("text", "")).strip()
+
+
 def _auto_detect_stt(wav_bytes):
     """Probe top locales in parallel and pick the best spoken transcript."""
     best_lang, best_text, best_score = "", "", -1.0
@@ -189,6 +215,15 @@ def api_stt():
 
     raw_lang = str(request.form.get("lang") or "auto").strip()
     if not raw_lang or raw_lang.lower() == "auto":
+        key = os.environ.get("GROQ_API_KEY")
+        if key:
+            try:
+                code, text = _whisper_stt(raw, key)
+                if text:
+                    print(f"[mic] Whisper heard '{code}'")
+                    return jsonify(text=text, lang=code, detected_lang=code)
+            except (requests.RequestException, ValueError) as exc:
+                print(f"[mic] Whisper failed: {exc}")   # fall back to the old method
         best_lang, text, err = _auto_detect_stt(raw)
         if err:
             return jsonify(error=err), 502
