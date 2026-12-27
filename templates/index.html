@@ -309,7 +309,7 @@ function useMyLocation(announce) {
     const ok = await loadDashboard({ lat: pos.coords.latitude, lon: pos.coords.longitude });
     if (ok && announce) addMessage(`I'm showing the weather for ${current.place} on the left. Ask me about rain, clothes, wind or other days!`, "bot");
   }, () => dashMessage("Location access is off. Search a city above, like 'Kothakota, Chittoor'."),
-  { timeout: 15000, enableHighAccuracy: true });
+  { timeout: 8000, enableHighAccuracy: false, maximumAge: 600000 });
 }
 
 $("searchBtn").onclick = () => { const c = $("city").value.trim(); if (c) loadDashboard({ city: c }); };
@@ -716,9 +716,16 @@ mic.onclick = () => {
 };
 $("voiceOn").addEventListener("change", e => { if (!e.target.checked) stopAllSpeech(); });
 
+// remember the chosen language for next time
+try { const l = localStorage.getItem("micLang"); if (l) { $("lang").value = l; if (rec) rec.lang = speechTag(l); } } catch (_) {}
+$("lang").addEventListener("change", () => { try { localStorage.setItem("micLang", $("lang").value); } catch (_) {} });
+
 /* ======================= start ======================= */
 addMessage("Hi! I'm your weather buddy 👋 Ask me about the weather in any city or village.", "bot");
 useMyLocation(true);
+setTimeout(() => {                      // show the last weather while GPS is working
+  try { const d = JSON.parse(localStorage.getItem("wx:last")); if (d && !current) { current = d; renderDash(); } } catch (_) {}
+}, 0);
 </script>
 <!-- ============ weather picture for the top card (added; code above is unchanged) ============ -->
 <script>
@@ -1109,6 +1116,115 @@ useMyLocation(true);
       layout.classList.remove("wide-chat");
     }
   });
+})();
+</script>
+<!-- ============ fast weather: phone asks Open-Meteo directly (added) ============ -->
+<script>
+(function () {
+  const FRESH = 10 * 60000;            // reuse saved weather for 10 minutes
+  let latest = 0;                      // only the newest request may update the screen
+
+  async function getJSON(url) {
+    const stop = new AbortController();
+    const timer = setTimeout(() => stop.abort(), url.includes("reverse") ? 2500 : 10000);
+    try {
+      const res = await fetch(url, { signal: stop.signal });
+      if (!res.ok) throw new Error(res.status);
+      return await res.json();
+    } finally { clearTimeout(timer); }
+  }
+
+  const osm = "https://nominatim.openstreetmap.org/";
+
+  async function locate(p) {
+    if (p.lat != null && p.lon != null) {
+      let place = p.place;
+      if (!place) {                    // "My location": find the place name
+        try {
+          const r = await getJSON(`${osm}reverse?format=jsonv2&accept-language=en&lat=${p.lat}&lon=${p.lon}`);
+          const a = r.address || {};
+          place = [a.village || a.town || a.city || a.suburb || a.county, a.state_district, a.state]
+            .filter(Boolean).join(", ");
+        } catch (_) {}
+      }
+      return { lat: Number(p.lat), lon: Number(p.lon), place: place || "Your location" };
+    }
+    const r = await getJSON(`${osm}search?format=jsonv2&limit=1&accept-language=en&q=${encodeURIComponent(p.city)}`);
+    return r.length ? { lat: Number(r[0].lat), lon: Number(r[0].lon), place: r[0].display_name } : null;
+  }
+
+  function shape(spot, d) {            // same fields the page already uses
+    const c = d.current, x = d.daily;
+    return {
+      place: spot.place, latitude: spot.lat, longitude: spot.lon, time: c.time,
+      code: c.weather_code, temp: Math.round(c.temperature_2m),
+      humidity: c.relative_humidity_2m, wind: c.wind_speed_10m,
+      high: Math.round(x.temperature_2m_max[0]), low: Math.round(x.temperature_2m_min[0]),
+      rain_chance: x.precipitation_probability_max[0],
+      daily: x.time.map((date, i) => ({
+        date, code: x.weather_code[i], pop: x.precipitation_probability_max[i],
+        tmax: Math.round(x.temperature_2m_max[i]), tmin: Math.round(x.temperature_2m_min[i])
+      }))
+    };
+  }
+
+  loadDashboard = async function (payload) {
+    const mine = ++latest;
+    const key = "wx:" + (payload.city ? payload.city.toLowerCase()
+      : (+payload.lat).toFixed(3) + "," + (+payload.lon).toFixed(3));
+    let saved = null;
+    try { saved = JSON.parse(localStorage.getItem(key)); } catch (_) {}
+    const show = data => {
+      current = payload.place ? { ...data, place: payload.place } : data;
+      renderDash();
+    };
+    if (saved) show(saved.data);               // appears instantly
+    else dashMessage("Loading weather…");
+    if (saved && Date.now() - saved.time < FRESH) return true;
+
+    try {
+      const spot = await locate(payload);
+      if (mine !== latest) return false;
+      if (!spot) { dashMessage(`I couldn't find '${payload.city}'. Check the spelling, or add the district.`); return false; }
+      const d = await getJSON(`https://api.open-meteo.com/v1/forecast?latitude=${spot.lat}&longitude=${spot.lon}` +
+        "&current=temperature_2m,relative_humidity_2m,weather_code,wind_speed_10m" +
+        "&daily=weather_code,temperature_2m_max,temperature_2m_min,precipitation_probability_max" +
+        "&forecast_days=7&timezone=auto");
+      if (mine !== latest) return false;
+      const data = shape(spot, d);
+      show(data);
+      try { localStorage.setItem("wx:last", JSON.stringify(current)); } catch (_) {}
+      try { localStorage.setItem(key, JSON.stringify({ time: Date.now(), data })); } catch (_) {}
+      return true;
+    } catch (_) {
+      if (mine !== latest) return false;
+      if (saved) return true;                  // keep showing the older weather
+      dashMessage("Couldn't load the weather. Check your internet and tap Search again.");
+      return false;
+    }
+  };
+})();
+</script>
+<!-- ============ chatbot: browser downloads weather if the server is blocked (added) ============ -->
+<script>
+(function () {
+  const realFetch = window.fetch.bind(window);
+  window.fetch = async function (url, options) {
+    if (url !== "/api/chat") return realFetch(url, options);
+    const body = JSON.parse(options.body);
+    body.weather = [];
+    for (let i = 0; i < 4; i++) {
+      const res = await realFetch(url, { ...options, body: JSON.stringify(body) });
+      const reply = await res.clone().json().catch(() => null);
+      if (!reply || !reply.need) return res;
+      try {
+        const w = await realFetch(reply.need.url);
+        if (!w.ok) break;
+        body.weather.push({ lat: reply.need.lat, lon: reply.need.lon, data: await w.json() });
+      } catch (_) { break; }
+    }
+    return new Response(JSON.stringify({ reply: "The weather service is busy. Please try again in a minute.", lang: "en" }));
+  };
 })();
 </script>
 </body>
