@@ -191,6 +191,12 @@ const LABELS = {0:"Sunny",1:"Mostly sunny",2:"Partly cloudy",3:"Cloudy",45:"Fogg
   71:"Light snow",73:"Snowy",75:"Heavy snow",77:"Snow",80:"Light showers",81:"Rain showers",82:"Heavy showers",
   85:"Snow showers",86:"Heavy snow showers",95:"Thunderstorm",96:"Thunderstorm & hail",99:"Thunderstorm & hail"};
 const label = (code, fallback) => LABELS[code] || fallback || "Unknown";
+// after sunset (same hours as the night background) don't say "sunny"
+const hourOf = t => t && t.includes("T") ? Number(t.split("T")[1].slice(0, 2)) : 12;
+const isNight = h => h >= 19 || h < 6;
+const NIGHT_LABELS = {0:"Clear night",1:"Mostly clear",2:"Partly cloudy"};
+const skyLabel = (code, fallback, h) => (isNight(h) && NIGHT_LABELS[code]) || label(code, fallback);
+const skyIcon = (code, h) => isNight(h) && code <= 2 ? "🌙" : icon(code);
 function rainText(pop) {                       // short text for forecast cards
   if (pop == null) return "";
   if (pop < 20) return "No rain";
@@ -252,10 +258,10 @@ function renderDash() {
   hero.appendChild(el("p", "place", w.place));
   hero.appendChild(el("p", "time", localTime(w.time)));
   const main = el("div", "main");
-  main.appendChild(el("div", "icon", icon(w.code)));
+  main.appendChild(el("div", "icon", skyIcon(w.code, hour)));
   main.appendChild(el("div", "temp", w.temp == null ? "–" : toU(w.temp) + "°"));
   hero.appendChild(main);
-  hero.appendChild(el("div", "desc", label(w.code, w.desc)));
+  hero.appendChild(el("div", "desc", skyLabel(w.code, w.desc, hour)));
   const hi = w.high == null ? "–" : toU(w.high) + "°";
   const lo = w.low == null ? "–" : toU(w.low) + "°";
   hero.appendChild(el("div", "hl", `High ${hi} · Low ${lo}`));
@@ -278,8 +284,8 @@ function renderDash() {
   w.daily.forEach((d, i) => {
     const c = el("div", "day");
     c.appendChild(el("div", "d", dayName(d.date, i)));
-    c.appendChild(el("div", "i", icon(d.code)));
-    c.appendChild(el("div", "c", label(d.code, d.desc)));
+    c.appendChild(el("div", "i", i === 0 ? skyIcon(d.code, hourOf(w.time)) : icon(d.code)));
+    c.appendChild(el("div", "c", i === 0 ? skyLabel(d.code, d.desc, hourOf(w.time)) : label(d.code, d.desc)));
     const dmax = d.tmax == null ? "–" : toU(d.tmax) + "°";
     const dmin = d.tmin == null ? "–" : toU(d.tmin) + "°";
     c.appendChild(el("div", "", `${dmax} / ${dmin}`));
@@ -530,7 +536,7 @@ async function speak(text, langHint) {
 function dashSummary() {
   if (!current) return "";
   const w = current, u = unit === "C" ? "degrees Celsius" : "degrees Fahrenheit";
-  let t = `Weather in ${w.place.split(",")[0]}. Right now it is ${toU(w.temp)} ${u} and ${label(w.code, w.desc)}. ` +
+  let t = `Weather in ${w.place.split(",")[0]}. Right now it is ${toU(w.temp)} ${u} and ${skyLabel(w.code, w.desc, hourOf(w.time))}. ` +
           `Today the high is ${toU(w.high)} and the low is ${toU(w.low)}. ${rainSentence(w.rain_chance)}`;
   const d = w.daily[1];
   if (d) t += ` Tomorrow will be ${label(d.code, d.desc)}, and ${rainText(d.pop).toLowerCase().replace(/\(.*\)/, "")}.`;
@@ -952,7 +958,7 @@ setTimeout(() => {                      // show the last weather while GPS is wo
       const hr = Number(t.slice(11, 13));
       const c = el("div", "day" + (hr === nowHour ? " now" : ""));
       c.appendChild(el("div", "d", hr === nowHour ? "Now" : `${hr % 12 || 12} ${hr < 12 ? "AM" : "PM"}`));
-      c.appendChild(el("div", "i", icon(h.weather_code[i])));
+      c.appendChild(el("div", "i", skyIcon(h.weather_code[i], hr)));
       c.appendChild(el("div", "c", toU(h.temperature_2m[i]) + "°"));
       const pop = h.precipitation_probability[i];
       c.appendChild(el("div", "r", pop == null ? "" : `💧 ${pop}%`));
@@ -1225,6 +1231,53 @@ setTimeout(() => {                      // show the last weather while GPS is wo
     }
     return new Response(JSON.stringify({ reply: "The weather service is busy. Please try again in a minute.", lang: "en" }));
   };
+})();
+</script>
+<!-- ============ moving sky on the weather card (added) ============ -->
+<style>
+  .hero > .fx { position:absolute; inset:0; z-index:0; overflow:hidden; pointer-events:none; }
+  .fx i { position:absolute; display:block; border-radius:50%; }
+  .fx .cloud { width:220px; height:60px; left:-240px; background:rgba(255,255,255,.28); filter:blur(16px);
+               animation:drift linear infinite; }
+  .fx .star { width:3px; height:3px; background:#fff; animation:twinkle ease-in-out infinite alternate; }
+  .fx .drop { width:2px; height:18px; top:-20px; border-radius:2px; background:rgba(200,225,255,.7);
+              animation:fall linear infinite; }
+  .fx .flake { width:6px; height:6px; top:-10px; background:#fff; animation:fall linear infinite; }
+  @keyframes drift { to { left:100%; } }
+  @keyframes twinkle { from { opacity:.1; } to { opacity:1; } }
+  @keyframes fall { to { top:105%; } }
+  @media (prefers-reduced-motion: reduce) { .fx { display:none !important; } }
+</style>
+<script>
+(function () {
+  const box = document.getElementById("dashBody");
+  const rand = (a, b) => a + Math.random() * (b - a);
+  function add(fx, type, count, top, time) {
+    for (let n = 0; n < count; n++) {
+      const p = document.createElement("i");
+      p.className = type;
+      const seconds = rand(time[0], time[1]);
+      p.style.animationDuration = seconds + "s";
+      p.style.animationDelay = -rand(0, seconds) + "s";   // already moving when the card appears
+      if (type !== "cloud") p.style.left = rand(0, 100) + "%";
+      if (top) p.style.top = rand(top[0], top[1]) + "%";
+      fx.appendChild(p);
+    }
+  }
+  function animate() {
+    const hero = box.querySelector(".hero");
+    if (!hero || !current || hero.querySelector(".fx")) return;
+    const fx = document.createElement("div");
+    fx.className = "fx";
+    const c = current.code;
+    if ((c >= 71 && c <= 77) || c === 85 || c === 86) add(fx, "flake", 45, null, [4, 8]);
+    else if (c >= 51) add(fx, "drop", 70, null, [0.6, 1.2]);
+    else if (isNight(hourOf(current.time))) add(fx, "star", 35, [3, 60], [1, 3]);
+    add(fx, "cloud", c <= 1 ? 3 : 6, [0, 65], [18, 40]);
+    hero.prepend(fx);
+  }
+  new MutationObserver(animate).observe(box, { childList: true, subtree: true });
+  animate();
 })();
 </script>
 </body>
