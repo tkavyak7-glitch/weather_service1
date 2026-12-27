@@ -1205,5 +1205,27 @@ setTimeout(() => {                      // show the last weather while GPS is wo
   };
 })();
 </script>
+<!-- ============ chatbot: browser downloads weather if the server is blocked (added) ============ -->
+<script>
+(function () {
+  const realFetch = window.fetch.bind(window);
+  window.fetch = async function (url, options) {
+    if (url !== "/api/chat") return realFetch(url, options);
+    const body = JSON.parse(options.body);
+    body.weather = [];
+    for (let i = 0; i < 4; i++) {
+      const res = await realFetch(url, { ...options, body: JSON.stringify(body) });
+      const reply = await res.clone().json().catch(() => null);
+      if (!reply || !reply.need) return res;
+      try {
+        const w = await realFetch(reply.need.url);
+        if (!w.ok) break;
+        body.weather.push({ lat: reply.need.lat, lon: reply.need.lon, data: await w.json() });
+      } catch (_) { break; }
+    }
+    return new Response(JSON.stringify({ reply: "The weather service is busy. Please try again in a minute.", lang: "en" }));
+  };
+})();
+</script>
 </body>
 </html>

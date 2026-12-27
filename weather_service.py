@@ -1,5 +1,6 @@
 import difflib
 import re
+import threading
 import time
 from datetime import datetime
 
@@ -170,6 +171,15 @@ def get_coordinates(place):
 
 
 # 3. Get weather information (today + up to 15 more days)
+# If the server is refused (429), the visitor's browser downloads the data instead.
+per_request = threading.local()      # .supplied = data sent by the browser, .missed = URL we need
+_cache = {}                          # (lat, lon) -> (time, data)
+
+
+def place_key(latitude, longitude):
+    return (round(float(latitude), 3), round(float(longitude), 3))
+
+
 def get_weather(latitude, longitude):
     url = "https://api.open-meteo.com/v1/forecast"
     params = {
@@ -193,7 +203,23 @@ def get_weather(latitude, longitude):
         "timezone": "auto",  # dates match the city's local time
     }
 
-    return request_json(url, params)
+    key = place_key(latitude, longitude)
+    supplied = getattr(per_request, "supplied", {})
+    if key in supplied:
+        return supplied[key]
+    saved = _cache.get(key)
+    if saved and time.time() - saved[0] < 600:
+        return saved[1]
+    try:
+        data = request_json(url, params, retries=2, timeout=8)
+    except WeatherAPIError:
+        if saved and time.time() - saved[0] < 3600:
+            return saved[1]
+        per_request.missed = {"lat": latitude, "lon": longitude,
+                              "url": requests.Request("GET", url, params=params).prepare().url}
+        raise WeatherAPIError("The weather service is busy. Please try again in a minute.")
+    _cache[key] = (time.time(), data)
+    return data
 
 
 # 4. Helpers to label days correctly

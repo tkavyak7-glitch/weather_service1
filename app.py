@@ -12,7 +12,8 @@ import requests
 from flask import Flask, Response, jsonify, request, send_from_directory, session
 
 from chatbot import _place_from_coordinates, dashboard_data, handle_message_with_lang
-from weather_service import WeatherAPIError, _build_location, get_coordinates, get_weather
+from weather_service import (WeatherAPIError, _build_location, get_coordinates, get_weather,
+                             per_request, place_key)
 
 try:
     import speech_recognition as sr
@@ -75,9 +76,17 @@ def api_chat():
     if not message:
         return jsonify(reply="Type a weather question to get started.", lang="en", speech_lang="en-IN")
     lang = str(data.get("lang", "")).strip() or None
+    per_request.missed, per_request.supplied = None, {}
+    for item in (data.get("weather") or [])[:3]:
+        try:
+            per_request.supplied[place_key(item["lat"], item["lon"])] = dict(item["data"])
+        except (KeyError, TypeError, ValueError):
+            pass
     reply, location, reply_lang, speech_lang = handle_message_with_lang(
         message, _saved_location(data), lang=lang
     )
+    if per_request.missed:           # ask the browser to download the weather, then retry
+        return jsonify(need=per_request.missed)
     _remember(location)
     return jsonify(reply=reply, location=location, lang=reply_lang, speech_lang=speech_lang)
 
